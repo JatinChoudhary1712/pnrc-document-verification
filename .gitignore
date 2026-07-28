@@ -1,0 +1,18 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv
+
+# Local run output
+output/
+
+# Sensitive student data (Aadhar numbers, PII) - never commit
+json_data
+data_500.xlsx
+aadhar_extract.xlsx
