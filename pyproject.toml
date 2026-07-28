@@ -5,12 +5,16 @@ description = "Add your description here"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
+    "fastapi>=0.136.3",
     "ollama>=0.6.2",
     "openpyxl>=3.1.5",
     "paddleocr>=3.7.0",
     "paddlepaddle>=3.3.1",
     "pandas>=3.0.5",
     "pymupdf>=1.28.0",
+    "python-multipart>=0.0.32",
     "requests>=2.34.2",
+    "tqdm>=4.69.1",
+    "uvicorn[standard]>=0.51.0",
     "vllm>=0.26.0",
 ]

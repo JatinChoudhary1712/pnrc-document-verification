@@ -16,7 +16,6 @@ from PIL import Image
 # Configuration
 # ----------------------------
 MODEL = "GLM-OCR:latest"
-STRUCTURE_MODEL = "llama3.2:3b"
 JSON_DATA_PATH = "json_data"
 AADHAR_FIELD = "Aadhar Card Document"
 EXCEL_OUTPUT_PATH = "aadhar_extract.xlsx"
@@ -24,25 +23,7 @@ MAX_IMAGE_DIM = 4096
 MAX_TOKENS = 8192
 
 TEXT_PROMPT = "Text Recognition:"
-
-STRUCTURE_PROMPT_TEMPLATE = """\
-Below is raw OCR output extracted from an Aadhar Card. The OCR text may \
-contain noise, garbled characters, or stray translated fragments - ignore \
-anything that doesn't look like a real field value.
-
-Using ONLY the information below, return a single valid JSON object with \
-exactly these keys: Name, Aadhar No, Gender, DOB.
-
-Rules:
-- Aadhar No must be a 12-digit integer with no spaces or dashes.
-- Name should be in English, exactly as printed on the card.
-- Gender must be "Male" or "Female".
-- DOB must be formatted as DD-MM-YYYY.
-- Output ONLY the JSON object. No markdown fences, no commentary.
-
-=== Aadhar Card OCR text ===
-{aadhar_text}
-"""
+TABLE_PROMPT = "Table Recognition:"
 
 
 # ----------------------------
@@ -113,9 +94,9 @@ def run_ocr(
     payload = {
         "model": model,
         "prompt": prompt,
-        "stream": False,
+        "stream": True,
         "options": {
-            "num_predict": 2048,
+            "num_predict": MAX_TOKENS,
             "num_ctx": 32768,
             "temperature": 0,
             "top_p": 0.00001,
@@ -130,28 +111,65 @@ def run_ocr(
         f"{host}/api/generate",
         json=payload,
         timeout=300,
+        stream=True,
     )
 
     if not response.ok:
         print(f"\nOllama error {response.status_code}: {response.text}")
     response.raise_for_status()
 
-    return response.json()["response"]
+    # Small/ambiguous crops sometimes make the model answer correctly, then
+    # keep going: either it echoes the answer again inside a spurious
+    # "```markdown" fence, or it cycles the same phrase/paragraph outright,
+    # with or without line breaks, until num_predict is hit. Check after
+    # every streamed chunk and cut the connection the moment either happens,
+    # instead of waiting out the full token budget.
+    text = ""
+    for line in response.iter_lines():
+        if not line:
+            continue
+        chunk = json.loads(line)
+        text += chunk["response"]
+
+        fence = text.find("```")
+        if fence != -1:
+            response.close()
+            return text[:fence].rstrip()
+
+        cut = cut_repeating_tail(text)
+        if cut is not None:
+            response.close()
+            return cut
+
+        if chunk.get("done"):
+            break
+
+    return text
+
+
+def cut_repeating_tail(
+    text: str, min_period: int = 4, min_total_span: int = 20, min_repeats: int = 4, max_period: int = 400
+) -> str | None:
+    n = len(text)
+    for period in range(min_period, max_period + 1):
+        repeats = max(min_repeats, -(-min_total_span // period))
+        span = period * repeats
+        if n < span:
+            continue
+        tail = text[-span:]
+        block = tail[:period]
+        if not all(tail[i * period:(i + 1) * period] == block for i in range(repeats)):
+            continue
+        start = n - span
+        while start - period >= 0 and text[start - period:start] == block:
+            start -= period
+        return text[: start + period]
+    return None
 
 
 # ----------------------------
 # Structuring
 # ----------------------------
-def extract_json(text: str) -> dict:
-    text = text.strip()
-    if text.startswith("```"):
-        text = text.split("```")[1]
-        if text.startswith("json"):
-            text = text[4:]
-        text = text.strip()
-    return json.loads(text)
-
-
 AADHAR_NO_LINE = re.compile(r"^\d{4}\s\d{4}\s\d{4}$")
 
 
@@ -175,6 +193,21 @@ def extract_aadhar_no(text: str) -> str | None:
 
 NAME_LINE = re.compile(r"[A-Za-z .]+")
 DOB_LABEL = re.compile(r"\bDOB\b|date of birth", re.IGNORECASE)
+DOB_VALUE = re.compile(r"\bDOB\b\s*[:\-]?\s*(\d{2})[/\-](\d{2})[/\-](\d{4})", re.IGNORECASE)
+GENDER_VALUE = re.compile(r"\b(Male|Female|Transgender)\b", re.IGNORECASE)
+
+
+def extract_dob(text: str) -> str | None:
+    match = DOB_VALUE.search(text)
+    if not match:
+        return None
+    day, month, year = match.groups()
+    return f"{day}-{month}-{year}"
+
+
+def extract_gender(text: str) -> str | None:
+    match = GENDER_VALUE.search(text)
+    return match.group(1).capitalize() if match else None
 
 
 def extract_name(text: str) -> str | None:
@@ -197,19 +230,50 @@ def extract_name(text: str) -> str | None:
     return None
 
 
+AADHAR_MARKERS = re.compile(r"aadhaar|unique identification authority|\buidai\b", re.IGNORECASE)
+TWELFTH_MARKERS = re.compile(
+    r"class[\s\-]*xii|senior secondary|senior school certificate|"
+    r"higher secondary certificate|\b10\s*\+\s*2\b|\bintermediate\b",
+    re.IGNORECASE,
+)
+TENTH_MARKERS = re.compile(
+    r"\bclass[\s\-]*x\b|matriculation|\bssc\b|secondary school (certificate|examination)|\bhigh school\b",
+    re.IGNORECASE,
+)
+
+
+def classify_document_text(text: str) -> str | None:
+    # Order matters: check the more specific/exclusive markers first so a 12th
+    # certificate's "... SCHOOL ... EXAMINATION" wording can't fall through to 10th.
+    if AADHAR_MARKERS.search(text):
+        return "aadhar"
+    if TWELFTH_MARKERS.search(text):
+        return "12th"
+    if TENTH_MARKERS.search(text):
+        return "10th"
+    return None
+
+
+def classify_document(url: str, host: str) -> str | None:
+    image_b64 = load_image_b64(url, MAX_IMAGE_DIM)
+    text = run_ocr(host, TEXT_PROMPT, image_b64)
+    return classify_document_text(text)
+
+
 def write_excel(rows: list[dict], path: str) -> None:
     workbook = openpyxl.Workbook()
     sheet = workbook.active
     sheet.title = "Aadhar"
-    sheet.append(["Index", "Name", "Aadhar No", "Gender", "DOB"])
+    sheet.append(["Index", "Name", "Aadhar No", "DOB", "Gender", "OCR Text"])
 
     for row in rows:
         sheet.append([
             row["Index"],
             row.get("Name"),
             row.get("Aadhar No"),
-            row.get("Gender"),
             row.get("DOB"),
+            row.get("Gender"),
+            row.get("OCR Text"),
         ])
 
     workbook.save(path)
@@ -237,7 +301,7 @@ def main():
     with open(JSON_DATA_PATH) as f:
         data = json.load(f)
 
-    raw_texts = {}
+    results = []
 
     for index in indices:
         record = data.get(index)
@@ -262,49 +326,13 @@ def main():
         print(f"\n========== {AADHAR_FIELD} TEXT OCR OUTPUT ==========\n")
         print(aadhar_text)
 
-        raw_texts[index] = aadhar_text
-
-    results = []
-
-    for index, aadhar_text in raw_texts.items():
-        print(f"\n#################### STRUCTURING RECORD {index} ####################")
-
-        structure_prompt = STRUCTURE_PROMPT_TEMPLATE.format(aadhar_text=aadhar_text)
-
-        print("\nStructuring extracted fields...")
-        structured_response = run_ocr(
-            host,
-            structure_prompt,
-            model=STRUCTURE_MODEL,
-        )
-
-        print("\n========== STRUCTURED JSON OUTPUT ==========\n")
-        print(structured_response)
-
-        try:
-            parsed = extract_json(structured_response)
-        except json.JSONDecodeError as e:
-            print(f"\nFailed to parse structured JSON for record {index}: {e}")
-            continue
-
-        aadhar_no = extract_aadhar_no(aadhar_text)
-        if aadhar_no is None:
-            print(f"\nCould not regex-extract Aadhar No for record {index}, "
-                  f"falling back to LLM value")
-            aadhar_no = parsed.get("Aadhar No")
-
-        name = extract_name(aadhar_text)
-        if name is None:
-            print(f"\nCould not regex-extract Name for record {index}, "
-                  f"falling back to LLM value")
-            name = parsed.get("Name")
-
         results.append({
             "Index": index,
-            "Name": name,
-            "Aadhar No": aadhar_no,
-            "Gender": parsed.get("Gender"),
-            "DOB": parsed.get("DOB"),
+            "Name": extract_name(aadhar_text),
+            "Aadhar No": extract_aadhar_no(aadhar_text),
+            "DOB": extract_dob(aadhar_text),
+            "Gender": extract_gender(aadhar_text),
+            "OCR Text": aadhar_text,
         })
 
     write_excel(results, EXCEL_OUTPUT_PATH)

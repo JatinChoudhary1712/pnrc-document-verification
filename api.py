@@ -1,0 +1,55 @@
+import shutil
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+from fastapi import FastAPI, File, HTTPException, UploadFile
+from paddleocr import LayoutDetection
+
+from layout_pipeline import CROP_DIR, OUTPUT_DIR, process_upload
+from main import resolve_ollama_host
+
+ALLOWED_SUFFIXES = {".pdf", ".png", ".jpg", ".jpeg"}
+
+state: dict = {}
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    print("Finding Ollama server...")
+    state["host"] = resolve_ollama_host()
+    print(f"Connected to {state['host']}")
+
+    CROP_DIR.mkdir(parents=True, exist_ok=True)
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    state["model"] = LayoutDetection(model_name="PP-DocLayoutV3", threshold=0.2)
+    yield
+
+
+app = FastAPI(title="Unlimited OCR", lifespan=lifespan)
+
+
+@app.get("/health")
+def health():
+    return {"status": "ok", "ollama": state.get("host")}
+
+
+@app.post("/ocr")
+async def ocr(file: UploadFile = File(...)):
+    suffix = Path(file.filename or "").suffix.lower()
+    if suffix not in ALLOWED_SUFFIXES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported file type. Allowed: {', '.join(sorted(ALLOWED_SUFFIXES))}",
+        )
+
+    dest = OUTPUT_DIR / Path(file.filename or f"upload{suffix}").name
+    with dest.open("wb") as out:
+        shutil.copyfileobj(file.file, out)
+
+    return process_upload(str(dest), state["model"], state["host"])
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    uvicorn.run("api:app", host="0.0.0.0", port=8000, reload=False)

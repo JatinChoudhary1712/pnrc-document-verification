@@ -4984,25 +4984,33 @@ name = "unlimited-ocr"
 version = "0.1.0"
 source = { virtual = "." }
 dependencies = [
+    { name = "fastapi" },
     { name = "ollama" },
     { name = "openpyxl" },
     { name = "paddleocr" },
     { name = "paddlepaddle" },
     { name = "pandas" },
     { name = "pymupdf" },
+    { name = "python-multipart" },
     { name = "requests" },
+    { name = "tqdm" },
+    { name = "uvicorn", extra = ["standard"] },
     { name = "vllm" },
 ]
 
 [package.metadata]
 requires-dist = [
+    { name = "fastapi", specifier = ">=0.136.3" },
     { name = "ollama", specifier = ">=0.6.2" },
     { name = "openpyxl", specifier = ">=3.1.5" },
     { name = "paddleocr", specifier = ">=3.7.0" },
     { name = "paddlepaddle", specifier = ">=3.3.1" },
     { name = "pandas", specifier = ">=3.0.5" },
     { name = "pymupdf", specifier = ">=1.28.0" },
+    { name = "python-multipart", specifier = ">=0.0.32" },
     { name = "requests", specifier = ">=2.34.2" },
+    { name = "tqdm", specifier = ">=4.69.1" },
+    { name = "uvicorn", extras = ["standard"], specifier = ">=0.51.0" },
     { name = "vllm", specifier = ">=0.26.0" },
 ]
 
