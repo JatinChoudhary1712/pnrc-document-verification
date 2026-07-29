@@ -15,15 +15,11 @@ from main import (
     MODEL,
     TABLE_PROMPT,
     TEXT_PROMPT,
-    classify_document_text,
     parse_indices,
     resolve_ollama_host,
     run_ocr,
 )
 from marksheet_extract import SUBJECT_COLS, blocks_text, extract_fields
-
-# Photos, logos, QR codes: nothing for GLM-OCR to recognize.
-SKIP_LABELS = {"image", "header_image"}
 
 OUTPUT_DIR = Path("output/layout")
 CROP_DIR = OUTPUT_DIR / "crops"
@@ -36,6 +32,7 @@ for col in SUBJECT_COLS:
 SCHEMA_COLUMNS += ["12th Roll No", "Year of Pass"]
 
 AADHAR_KEYS = ("Name", "Aadhar No", "DOB", "Gender")
+AADHAR_OUTPUT_KEYS = AADHAR_KEYS + ("Address",)
 MARKSHEET_KEYS = (
     "Name",
     "Father Name",
@@ -53,7 +50,10 @@ MARKSHEET_KEYS = (
 )
 INVALID_DOCUMENT = "not a valid document"
 NULL_RATIO_THRESHOLD = 0.5
-UPLOAD_KEYS = tuple(dict.fromkeys(MARKSHEET_KEYS + AADHAR_KEYS))
+
+DOC_TYPE_INVALID = "not_a_valid_document"
+DOC_TYPE_AADHAAR = "aadhaar_card"
+DOC_TYPE_MARKSHEET = "marksheet"
 
 
 def _is_missing(value) -> bool:
@@ -82,15 +82,6 @@ def _keys_for_record(record: dict) -> tuple[str, ...]:
     return tuple(keys)
 
 
-def finalize_result(fields: dict, doc_type: str | None) -> dict:
-    status = extraction_status(fields, UPLOAD_KEYS)
-    if status == INVALID_DOCUMENT:
-        return {"doc_type": doc_type, "status": status}
-    fields["doc_type"] = doc_type
-    fields["status"] = status
-    return fields
-
-
 def download(url: str, dest_dir: Path) -> str:
     dest = dest_dir / Path(urlparse(url).path).name
     dest.write_bytes(requests.get(url, timeout=30).content)
@@ -107,9 +98,6 @@ def process_regions(result, stem: str, host: str) -> dict:
         x1, y1, x2, y2 = (int(v) for v in box["coordinate"])
         crop = image[y1:y2, x1:x2]
         cv2.imwrite(str(CROP_DIR / f"{stem}_p{page}_{i}_{label}.jpg"), crop)
-
-        if label in SKIP_LABELS:
-            continue
 
         crop_b64 = base64.b64encode(cv2.imencode(".jpg", crop)[1]).decode()
         prompt = TABLE_PROMPT if label == "table" else TEXT_PROMPT
@@ -133,19 +121,34 @@ def process_document(local_path: str, model, host: str) -> dict:
         doc_path = OUTPUT_DIR / f"{stem}_p{document['page_index']}_document.json"
         doc_path.write_text(json.dumps(document, indent=2, ensure_ascii=False))
 
+        # Multi-page PDFs (e.g. Aadhaar front + back) split fields across
+        # pages - merge them instead of keeping only page 0's, which used to
+        # silently drop anything (like Address) that only the back page has.
+        if not fields:
+            fields = dict(document["fields"])
+        else:
+            for key, value in document["fields"].items():
+                if not fields.get(key) and value:
+                    fields[key] = value
+
         if document["page_index"] == 0:
-            fields = document["fields"]
             page0_document = document
 
     return {"fields": fields, "document": page0_document}
 
 
 def process_upload(local_path: str, model, host: str) -> dict:
-    result = process_document(local_path, model, host)
-    row = result["fields"]
-    text = blocks_text(result["document"].get("blocks", []))
-    doc_type = classify_document_text(text)
-    return finalize_result(row, doc_type)
+    # Classifying off a single full-page OCR pass (before layout detection)
+    # isn't reliable on this model - it garbles/drops header text on busy
+    # images (see Aadhaar's "Government of India" banner). Classify off the
+    # per-region extraction instead, which is what actually reads reliably.
+    fields = process_document(local_path, model, host)["fields"]
+
+    if extraction_status(fields, AADHAR_KEYS) == "ok":
+        return {"doc_type": DOC_TYPE_AADHAAR} | {key: fields.get(key) for key in AADHAR_OUTPUT_KEYS}
+    if extraction_status(fields, MARKSHEET_KEYS) == "ok":
+        return {"doc_type": DOC_TYPE_MARKSHEET} | {key: fields.get(key) for key in MARKSHEET_KEYS}
+    return {"doc_type": DOC_TYPE_INVALID}
 
 
 def process_record(index: str, record: dict, model, host: str) -> dict:
