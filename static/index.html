@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Unlimited OCR</title>
+<style>
+  body { font-family: system-ui, sans-serif; max-width: 640px; margin: 3rem auto; padding: 0 1rem; color: #222; }
+  h1 { font-size: 1.25rem; }
+  #drop {
+    border: 2px dashed #999; border-radius: 8px; padding: 2rem; text-align: center;
+    color: #666; cursor: pointer;
+  }
+  #drop.dragover { border-color: #333; color: #222; background: #f5f5f5; }
+  #file { display: none; }
+  #status { margin-top: 1rem; font-size: 0.9rem; color: #444; min-height: 1.2em; }
+  #bar-track { height: 10px; border-radius: 5px; background: #eee; margin-top: 0.5rem; overflow: hidden; }
+  #bar-fill { height: 100%; width: 0%; background: #3a7; transition: width 0.2s; }
+  table { border-collapse: collapse; width: 100%; margin-top: 1.5rem; font-size: 0.9rem; }
+  td, th { border: 1px solid #ddd; padding: 0.4rem 0.6rem; text-align: left; }
+  th { background: #fafafa; width: 40%; }
+  #doc-type { display: inline-block; margin-top: 1rem; padding: 0.2rem 0.6rem; border-radius: 4px; font-size: 0.85rem; }
+  .invalid { background: #fdd; color: #900; }
+  .valid { background: #dfd; color: #060; }
+</style>
+</head>
+<body>
+  <h1>Unlimited OCR</h1>
+  <div id="drop">Drop a document here, or click to choose a file<br>(.pdf, .png, .jpg, .jpeg)</div>
+  <input type="file" id="file" accept=".pdf,.png,.jpg,.jpeg">
+
+  <div id="status"></div>
+  <div id="bar-track"><div id="bar-fill"></div></div>
+
+  <div id="result"></div>
+
+  <script>
+    const drop = document.getElementById("drop");
+    const fileInput = document.getElementById("file");
+    const status = document.getElementById("status");
+    const barFill = document.getElementById("bar-fill");
+    const result = document.getElementById("result");
+
+    drop.addEventListener("click", () => fileInput.click());
+    drop.addEventListener("dragover", (e) => { e.preventDefault(); drop.classList.add("dragover"); });
+    drop.addEventListener("dragleave", () => drop.classList.remove("dragover"));
+    drop.addEventListener("drop", (e) => {
+      e.preventDefault();
+      drop.classList.remove("dragover");
+      if (e.dataTransfer.files.length) upload(e.dataTransfer.files[0]);
+    });
+    fileInput.addEventListener("change", () => {
+      if (fileInput.files.length) upload(fileInput.files[0]);
+    });
+
+    function setProgress(pct, text) {
+      barFill.style.width = pct + "%";
+      status.textContent = text;
+    }
+
+    function renderResult(data) {
+      const docType = data.doc_type || "unknown";
+      const isInvalid = docType === "not_a_valid_document";
+      let html = `<span id="doc-type" class="${isInvalid ? "invalid" : "valid"}">${docType}</span>`;
+      const rows = Object.entries(data).filter(([k]) => k !== "doc_type");
+      if (rows.length) {
+        html += "<table><tbody>";
+        for (const [key, value] of rows) {
+          html += `<tr><th>${key}</th><td>${value ?? ""}</td></tr>`;
+        }
+        html += "</tbody></table>";
+      }
+      result.innerHTML = html;
+    }
+
+    async function upload(file) {
+      result.innerHTML = "";
+      setProgress(0, `Uploading ${file.name}...`);
+
+      const formData = new FormData();
+      formData.append("file", file);
+
+      let response;
+      try {
+        response = await fetch("/ocr/stream", { method: "POST", body: formData });
+      } catch (err) {
+        setProgress(0, `Upload failed: ${err}`);
+        return;
+      }
+      if (!response.ok) {
+        setProgress(0, `Server error: ${response.status}`);
+        return;
+      }
+
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+
+        let newlineIndex;
+        while ((newlineIndex = buffer.indexOf("\n")) >= 0) {
+          const line = buffer.slice(0, newlineIndex).trim();
+          buffer = buffer.slice(newlineIndex + 1);
+          if (!line) continue;
+          handleEvent(JSON.parse(line));
+        }
+      }
+    }
+
+    function handleEvent(event) {
+      if (event.stage === "layout") {
+        setProgress(5, `Detected ${event.regions} region(s) on page ${event.page + 1}, starting OCR...`);
+      } else if (event.stage === "ocr") {
+        const pct = 5 + Math.round((event.current / event.total) * 90);
+        setProgress(pct, `OCR region ${event.current}/${event.total} (${event.label}) on page ${event.page + 1}...`);
+      } else if (event.stage === "document_done") {
+        setProgress(97, "Extracting fields...");
+      } else if (event.stage === "complete") {
+        setProgress(100, "Done.");
+        renderResult(event.result);
+      } else if (event.stage === "error") {
+        setProgress(0, `Error: ${event.message}`);
+      }
+    }
+  </script>
+</body>
+</html>
