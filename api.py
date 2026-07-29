@@ -76,6 +76,24 @@ async def ocr_stream(file: UploadFile = File(...)):
     return StreamingResponse(generate(), media_type="application/x-ndjson")
 
 
+@app.post("/ocr/bulk/stream")
+async def ocr_bulk_stream(files: list[UploadFile] = File(...)):
+    uploads = [(f.filename or f"upload_{i}", _save_upload(f)) for i, f in enumerate(files)]
+
+    def generate():
+        total = len(uploads)
+        for index, (filename, dest) in enumerate(uploads):
+            yield json.dumps({"stage": "file_start", "index": index, "total_files": total, "filename": filename}) + "\n"
+            try:
+                for event in process_upload(str(dest), state["model"], state["host"]):
+                    yield json.dumps({**event, "index": index, "filename": filename}) + "\n"
+            except Exception as exc:
+                yield json.dumps({"stage": "error", "index": index, "filename": filename, "message": str(exc)}) + "\n"
+        yield json.dumps({"stage": "bulk_complete", "total_files": total}) + "\n"
+
+    return StreamingResponse(generate(), media_type="application/x-ndjson")
+
+
 if __name__ == "__main__":
     import uvicorn
 
