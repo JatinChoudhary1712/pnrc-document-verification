@@ -15,15 +15,11 @@ from main import (
     MODEL,
     TABLE_PROMPT,
     TEXT_PROMPT,
-    classify_document_text,
     parse_indices,
     resolve_ollama_host,
     run_ocr,
 )
 from marksheet_extract import SUBJECT_COLS, blocks_text, extract_fields
-
-# Photos, logos, QR codes: nothing for GLM-OCR to recognize.
-SKIP_LABELS = {"image", "header_image"}
 
 OUTPUT_DIR = Path("output/layout")
 CROP_DIR = OUTPUT_DIR / "crops"
@@ -36,6 +32,7 @@ for col in SUBJECT_COLS:
 SCHEMA_COLUMNS += ["12th Roll No", "Year of Pass"]
 
 AADHAR_KEYS = ("Name", "Aadhar No", "DOB", "Gender")
+AADHAR_OUTPUT_KEYS = AADHAR_KEYS + ("Address",)
 MARKSHEET_KEYS = (
     "Name",
     "Father Name",
@@ -53,7 +50,10 @@ MARKSHEET_KEYS = (
 )
 INVALID_DOCUMENT = "not a valid document"
 NULL_RATIO_THRESHOLD = 0.5
-UPLOAD_KEYS = tuple(dict.fromkeys(MARKSHEET_KEYS + AADHAR_KEYS))
+
+DOC_TYPE_INVALID = "not_a_valid_document"
+DOC_TYPE_AADHAAR = "aadhaar_card"
+DOC_TYPE_MARKSHEET = "marksheet"
 
 
 def _is_missing(value) -> bool:
@@ -82,44 +82,40 @@ def _keys_for_record(record: dict) -> tuple[str, ...]:
     return tuple(keys)
 
 
-def finalize_result(fields: dict, doc_type: str | None) -> dict:
-    status = extraction_status(fields, UPLOAD_KEYS)
-    if status == INVALID_DOCUMENT:
-        return {"doc_type": doc_type, "status": status}
-    fields["doc_type"] = doc_type
-    fields["status"] = status
-    return fields
-
-
 def download(url: str, dest_dir: Path) -> str:
     dest = dest_dir / Path(urlparse(url).path).name
     dest.write_bytes(requests.get(url, timeout=30).content)
     return str(dest)
 
 
-def process_regions(result, stem: str, host: str) -> dict:
+def process_regions(result, stem: str, host: str):
+    """Generator: yields {"stage": "ocr", ...} progress, then a final
+    {"stage": "regions_done", "document": {...}}."""
     image = result["input_img"]
     page = result["page_index"] or 0
+    boxes = result["boxes"]
+    total = len(boxes)
     blocks = []
 
-    for i, box in enumerate(tqdm(result["boxes"], desc=f"{stem} p{page}", unit="region")):
+    for i, box in enumerate(tqdm(boxes, desc=f"{stem} p{page}", unit="region")):
         label = box["label"]
         x1, y1, x2, y2 = (int(v) for v in box["coordinate"])
         crop = image[y1:y2, x1:x2]
         cv2.imwrite(str(CROP_DIR / f"{stem}_p{page}_{i}_{label}.jpg"), crop)
 
-        if label in SKIP_LABELS:
-            continue
-
         crop_b64 = base64.b64encode(cv2.imencode(".jpg", crop)[1]).decode()
         prompt = TABLE_PROMPT if label == "table" else TEXT_PROMPT
         content = run_ocr(host, prompt, crop_b64, model=MODEL)
         blocks.append({"label": label, "content": content})
+        yield {"stage": "ocr", "page": page, "current": i + 1, "total": total, "label": label}
 
-    return {"input_path": result["input_path"], "page_index": page, "blocks": blocks}
+    document = {"input_path": result["input_path"], "page_index": page, "blocks": blocks}
+    yield {"stage": "regions_done", "document": document}
 
 
-def process_document(local_path: str, model, host: str) -> dict:
+def process_document(local_path: str, model, host: str):
+    """Generator: yields progress events, then a final
+    {"stage": "document_done", "fields": {...}, "document": {...}}."""
     stem = Path(local_path).stem
 
     fields = {}
@@ -128,24 +124,66 @@ def process_document(local_path: str, model, host: str) -> dict:
         result.save_to_img(save_path=str(OUTPUT_DIR))
         result.save_to_json(save_path=str(OUTPUT_DIR))
 
-        document = process_regions(result, stem, host)
+        page = result["page_index"] or 0
+        yield {"stage": "layout", "page": page, "regions": len(result["boxes"])}
+
+        document = None
+        for event in process_regions(result, stem, host):
+            if event["stage"] == "regions_done":
+                document = event["document"]
+            else:
+                yield event
+
         document["fields"] = extract_fields(document)
         doc_path = OUTPUT_DIR / f"{stem}_p{document['page_index']}_document.json"
         doc_path.write_text(json.dumps(document, indent=2, ensure_ascii=False))
 
+        # Multi-page PDFs (e.g. Aadhaar front + back) split fields across
+        # pages - merge them instead of keeping only page 0's, which used to
+        # silently drop anything (like Address) that only the back page has.
+        if not fields:
+            fields = dict(document["fields"])
+        else:
+            for key, value in document["fields"].items():
+                if not fields.get(key) and value:
+                    fields[key] = value
+
         if document["page_index"] == 0:
-            fields = document["fields"]
             page0_document = document
 
-    return {"fields": fields, "document": page0_document}
+    yield {"stage": "document_done", "fields": fields, "document": page0_document}
 
 
-def process_upload(local_path: str, model, host: str) -> dict:
-    result = process_document(local_path, model, host)
-    row = result["fields"]
-    text = blocks_text(result["document"].get("blocks", []))
-    doc_type = classify_document_text(text)
-    return finalize_result(row, doc_type)
+def last_event(events) -> dict:
+    """Drain a progress-yielding generator, returning only its final event."""
+    event = None
+    for event in events:
+        pass
+    return event
+
+
+def process_upload(local_path: str, model, host: str):
+    """Generator: yields progress events, then a final
+    {"stage": "complete", "result": {...}}."""
+    # Classifying off a single full-page OCR pass (before layout detection)
+    # isn't reliable on this model - it garbles/drops header text on busy
+    # images (see Aadhaar's "Government of India" banner). Classify off the
+    # per-region extraction instead, which is what actually reads reliably.
+    fields = None
+    for event in process_document(local_path, model, host):
+        if event["stage"] == "document_done":
+            fields = event["fields"]
+        else:
+            yield event
+
+    if extraction_status(fields, AADHAR_KEYS) == "ok":
+        result = {"doc_type": DOC_TYPE_AADHAAR} | {key: fields.get(key) for key in AADHAR_OUTPUT_KEYS}
+    elif extraction_status(fields, MARKSHEET_KEYS) == "ok":
+        result = {"doc_type": DOC_TYPE_MARKSHEET} | {key: fields.get(key) for key in MARKSHEET_KEYS}
+    else:
+        result = {"doc_type": DOC_TYPE_INVALID}
+
+    yield {"stage": "complete", "result": result}
 
 
 def process_record(index: str, record: dict, model, host: str) -> dict:
@@ -154,12 +192,12 @@ def process_record(index: str, record: dict, model, host: str) -> dict:
     marksheet_url = record.get("12th Document")
     if isinstance(marksheet_url, str) and marksheet_url.strip():
         local_path = download(marksheet_url, OUTPUT_DIR)
-        row.update(process_document(local_path, model, host)["fields"])
+        row.update(last_event(process_document(local_path, model, host))["fields"])
 
     aadhar_url = record.get("Aadhar Card Document")
     if isinstance(aadhar_url, str) and aadhar_url.strip():
         local_path = download(aadhar_url, OUTPUT_DIR)
-        aadhar_fields = process_document(local_path, model, host)["fields"]
+        aadhar_fields = last_event(process_document(local_path, model, host))["fields"]
         row["Name"] = row.get("Name") or aadhar_fields["Name"]
         row["Aadhar No"] = aadhar_fields["Aadhar No"]
         row["DOB"] = aadhar_fields["DOB"]

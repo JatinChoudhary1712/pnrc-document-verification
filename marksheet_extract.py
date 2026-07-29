@@ -20,8 +20,16 @@ FATHER_LABEL = re.compile(r"father'?s?\s*(?:/\s*guardian'?s?\s*)?name", re.IGNOR
 FATHER_INLINE_VALUE = re.compile(r"name\s+([A-Z][A-Z .]{1,40})\s*$", re.IGNORECASE)
 CONTINUATION_VALUE = re.compile(r"^:?\s*([A-Z][A-Z .]{1,40}?)\s*/")
 ROLL_NO = re.compile(r"roll no[^0-9]{0,20}?([0-9]{5,})", re.IGNORECASE)
+# Require the colon: plain "address" also shows up in unrelated Aadhaar
+# boilerplate ("identity and address should be updated..."), which has no
+# colon right after the word and would otherwise false-match.
+ADDRESS_LABEL = re.compile(r"address\s*:\s*(.*)", re.IGNORECASE | re.DOTALL)
+# GLM-OCR sometimes re-emits the whole address a second time in the same
+# block (interleaved with a print date) - stop at the first repeat/footer.
+ADDRESS_STOP = re.compile(r"address\s*:|details\s+as\s+on\s*:", re.IGNORECASE)
 YEAR = re.compile(r"\b(20\d{2})\b")
 EXCLUDED_SUBJECT_PREFIX = re.compile(r"^\s*[*#$]")
+EXCLUDED_SUBJECT_NAME = re.compile(r"grand\s*total|result\s*:", re.IGNORECASE)
 
 
 # ----------------------------
@@ -162,6 +170,26 @@ def extract_roll_no(blocks) -> str | None:
     return None
 
 
+def extract_address(blocks) -> str | None:
+    # Aadhaar cards that include an address print "Address:" either with the
+    # value inline in the same block, or as its own label with the multi-line
+    # address text as the very next block - handle both.
+    for i, block in enumerate(blocks):
+        match = ADDRESS_LABEL.search(block["content"])
+        if not match:
+            continue
+
+        raw = match.group(1)
+        stop = ADDRESS_STOP.search(raw)
+        value = re.sub(r"\s+", " ", raw[: stop.start()] if stop else raw).strip(" -")
+
+        if not value and i + 1 < len(blocks):
+            value = re.sub(r"\s+", " ", blocks[i + 1]["content"]).strip(" -")
+        if value:
+            return value
+    return None
+
+
 def extract_year(blocks) -> int | None:
     for block in blocks:
         content = block["content"]
@@ -237,7 +265,7 @@ def extract_subjects(blocks) -> list[dict]:
             subjects = []
             for row in rows[header_rows:]:
                 name = row[subject_col].strip()
-                if not name or EXCLUDED_SUBJECT_PREFIX.match(name):
+                if not name or EXCLUDED_SUBJECT_PREFIX.match(name) or EXCLUDED_SUBJECT_NAME.search(name):
                     continue
                 obtained = row[obtained_col].strip()
                 total = "100" if total_col == -1 else row[total_col].strip()
@@ -279,7 +307,7 @@ def blocks_text(blocks) -> str:
 def extract_fields(document: dict) -> dict:
     blocks = document["blocks"]
     full_text = blocks_text(blocks)
-    subjects = extract_subjects(blocks)
+    subjects = extract_subjects(blocks)[: len(SUBJECT_COLS)]
     obtained_sum = sum(s["obtained"] for s in subjects)
     total_sum = sum(s["total"] for s in subjects)
 
@@ -289,6 +317,7 @@ def extract_fields(document: dict) -> dict:
         "Aadhar No": extract_aadhar_no(full_text),
         "DOB": extract_dob(full_text),
         "Gender": extract_gender(full_text),
+        "Address": extract_address(blocks),
         "12th Board": extract_board(blocks),
         "Stream": infer_stream(subjects),
         "12th Obt Marks": obtained_sum or None,
